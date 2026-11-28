@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Compact, readable view of Moodle course sections via KoukeNeko's `moodle` CLI (read-only).
+#
+#   moodle-section <courseid>                 list sections (number, id, name); marks the current week
+#   moodle-section <courseid> week            render the section for the current semester week
+#   moodle-section <courseid> <number>        render section by its "section" number
+#   moodle-section <courseid> /<regex>/       render every section whose name matches (jq regex, case-insensitive)
+#   moodle-section <courseid> all             render the whole course
+#
+# Env: DATE=YYYY-MM-DD overrides "today" (for "week" detection).
+set -euo pipefail
+export MOODLE_NO_UPDATE_CHECK=1
+
+course=${1:?usage: moodle-section <courseid> [week|<number>|/regex/|all]}
+sel=${2:-}
+today=${DATE:-$(date +%F)}
+
+contents() { moodle --read-only course contents --params-json "{\"courseid\":$course${1:+,\"options\":[$1]}}"; }
+
+# Semester week from the course start date (week 1 = week containing startdate).
+startdate=$(moodle --read-only course show --param field=id --param value="$course" | jq -r '.courses[0].startdate')
+start_monday=$(date -d "@$startdate" +%F); start_monday=$(date -d "$start_monday -$(( $(date -d "$start_monday" +%u) - 1 )) days" +%F)
+sw=$(( ( $(date -d "$today" +%s) - $(date -d "$start_monday" +%s) ) / 604800 + 1 ))
+monday=$(date -d "$today -$(( $(date -d "$today" +%u) - 1 )) days" +%F)
+months=(Januar Februar März April Mai Juni Juli August September Oktober November Dezember)
+mon_de="$(date -d "$monday" +%-d). ${months[$(( $(date -d "$monday" +%-m) - 1 ))]}"
+# Matches "3. Semesterwoche", "SW3", "SW03", "Woche 3", or a date-range title starting at this Monday ("28. September - ...").
+week_re="(^|[^0-9])${sw}\\. ?(Semester)?woche|SW ?0?${sw}([^0-9]|$)|Woche ?0?${sw}([^0-9]|$)|^${mon_de}([^0-9]|$)"
+
+render='
+def txt: (. // "") | gsub("<br ?/?>|</p>|</li>";"\n") | gsub("<[^>]+>";"") | gsub("&nbsp;";" ") | gsub("&amp;";"&")
+         | gsub("&lt;";"<") | gsub("&gt;";">") | gsub("&quot;";"\"") | gsub("[ \t]+";" ") | gsub("\n\\s*\n+";"\n") | gsub("^\\s+|\\s+$";"");
+.[] | select($all or (if $num != "" then (.section|tostring) == $num else (.name|test($re;"i")) end))
+| "## [\(.section)] \(.name)",
+  (.summary|txt|select(. != "")),
+  (.modules[] | select(.uservisible != false)
+   | "- [\(.modname)] \(.name)  (cmid \(.id))"
+     + (if (.description|txt) != "" and .modname != "label" then "\n    " + (.description|txt|gsub("\n";"\n    ")) else "" end)
+     + (if .modname == "label" then "\n    " + (.description|txt|gsub("\n";"\n    ")) else "" end)
+     + ([.dates[]? | "\n    \(.label) \(.timestamp|strflocaltime("%Y-%m-%d %H:%M"))"] | join(""))
+     + ([.contents[]? | select(.type=="file") | "\n    file: \(.filename)  \(.fileurl)"] | join(""))
+     + (if .modname == "url" then ([.contents[]? | "\n    link: \(.fileurl)"] | join("")) else "" end)),
+  ""'
+
+case "$sel" in
+  "")
+    echo "# today $today = semester week $sw (course start $start_monday); week regex: $week_re"
+    contents '{"name":"excludemodules","value":true}' \
+      | jq -r --arg re "$week_re" '.[] | "\(if (.name|test($re;"i")) then "=>" else "  " end) \(.section)\t\(.id)\t\(.name)"' ;;
+  week)
+    out=$(contents | jq -r --arg re "$week_re" --arg num "" --argjson all false "$render")
+    if [[ -z $out ]]; then echo "No section matched semester week $sw (regex: $week_re). Run without a selector to list sections." >&2; exit 1; fi
+    echo "# semester week $sw ($monday)"; echo "$out" ;;
+  all)   contents | jq -r --arg re "" --arg num "" --argjson all true "$render" ;;
+  /*/)   r=${sel#/}; r=${r%/}; contents | jq -r --arg re "$r" --arg num "" --argjson all false "$render" ;;
+  *[!0-9]*) echo "selector must be week, all, a section number, or /regex/" >&2; exit 2 ;;
+  *)     contents "{\"name\":\"sectionnumber\",\"value\":$sel}" | jq -r --arg re "" --arg num "$sel" --argjson all false "$render" ;;
+esac

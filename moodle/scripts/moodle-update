@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Install the newest KoukeNeko moodle CLI release when the local binary is older.
+#
+#   moodle-update            compare with the newest GitHub release; install it if newer
+#
+# Env: MOODLE_BIN overrides the install path (default ~/.local/bin/moodle).
+# Needs curl, jq, tar and sha256sum (or shasum). Verifies the archive against checksums.txt.
+set -euo pipefail
+export MOODLE_NO_UPDATE_CHECK=1
+
+repo=KoukeNeko/Moodle-CLI
+bin=${MOODLE_BIN:-$HOME/.local/bin/moodle}
+
+latest=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" | jq -r .tag_name)
+[[ $latest == v* ]] || { echo "moodle-update: cannot read the newest release" >&2; exit 1; }
+latest=${latest#v}
+
+current=none
+[[ -x $bin ]] && current=$("$bin" version 2>/dev/null | awk '{print $2}')
+
+if [[ $current != none ]] && [[ $(printf '%s\n%s\n' "$latest" "$current" | sort -V | tail -1) == "$current" ]]; then
+  echo "moodle $current is up to date (newest release: $latest)"
+  exit 0
+fi
+
+case $(uname -s) in Linux) os=linux ;; Darwin) os=darwin ;; *) echo "moodle-update: unsupported OS" >&2; exit 1 ;; esac
+case $(uname -m) in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) echo "moodle-update: unsupported CPU" >&2; exit 1 ;; esac
+
+archive=moodle-cli_${latest}_${os}_${arch}.tar.gz
+base=https://github.com/$repo/releases/download/v$latest
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+curl -fsSL -o "$tmp/$archive" "$base/$archive"
+curl -fsSL -o "$tmp/checksums.txt" "$base/checksums.txt"
+grep " $archive\$" "$tmp/checksums.txt" > "$tmp/sum"
+if command -v sha256sum >/dev/null; then
+  (cd "$tmp" && sha256sum -c --quiet sum)
+else
+  (cd "$tmp" && shasum -a 256 -c --quiet sum)
+fi
+
+mkdir "$tmp/x"
+tar -xzf "$tmp/$archive" -C "$tmp/x" moodle
+mkdir -p "$(dirname "$bin")"
+install -m 755 "$tmp/x/moodle" "$bin"
+echo "moodle updated: $current -> $("$bin" version | awk '{print $2}')"
